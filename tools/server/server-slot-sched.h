@@ -127,6 +127,12 @@ struct server_slot_plan {
 
     // save the slot state to the prompt cache, then load the best match for the task
     bool update_cache = false;
+
+    // the slot is session-managed: the caller stamps the task's session on it before launch
+    bool session = false;
+
+    // load the session dump into the slot before launch (implies session)
+    bool restore_session = false;
 };
 
 // decides only, the caller applies the plan

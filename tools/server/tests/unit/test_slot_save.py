@@ -7,14 +7,45 @@ import struct
 # sequence state file: magic(4) version(4) payload_size(4), then payload_size llama_token words
 STATE_FILE_HEADER_SIZE = 12
 
+# session dumps are written as llama-session-<modeltag>-<sid>.bin, where the 8-char model
+# tag namespaces the file per model (router mode). The tag is unknown here, so a dump is
+# identified by its stable prefix and its -<sid>.bin suffix.
+SESSION_PREFIX = "llama-session-"
+SESSION_SUFFIX = ".bin"
+SESSION_TAG_LEN = 8
+
+
+def session_dumps(server):
+    return [n for n in os.listdir(server.slot_save_path)
+            if n.startswith(SESSION_PREFIX) and n.endswith(SESSION_SUFFIX)]
+
+
+def session_dump_sid(name):
+    rest = name[len(SESSION_PREFIX):-len(SESSION_SUFFIX)]  # <modeltag>-<sid>
+    return rest[SESSION_TAG_LEN + 1:]                      # strip <modeltag>-
+
+
+def session_dump(server, sid):
+    for name in session_dumps(server):
+        if session_dump_sid(name) == sid:
+            return os.path.join(server.slot_save_path, name)
+    return None
+
 server = ServerPreset.tinyllama2()
+server_noflag = ServerPreset.tinyllama2()
 
 @pytest.fixture(autouse=True)
 def create_server(tmp_path):
-    global server
+    global server, server_noflag
     server = ServerPreset.tinyllama2()
     server.slot_save_path = str(tmp_path)
     server.temperature = 0.0
+    server.session_id_headers = "x-session-id,session_id"
+
+    # same server without the --slot-save-sessions flag
+    server_noflag = ServerPreset.tinyllama2()
+    server_noflag.slot_save_path = str(tmp_path)
+    server_noflag.temperature = 0.0
 
 
 def test_slot_save_restore():
@@ -924,3 +955,607 @@ def test_prompt_cache_swa_window(swa_window_server):
 
     assert cached["cache_n"]  == direct["cache_n"]
     assert cached["prompt_n"] == direct["prompt_n"]
+
+
+#
+# Session-keyed automatic save/restore.
+#
+# A session id in the request (body field or affinity headers) makes the server
+# persist the evicted session's KV state to slot_save_path and restore it on the
+# next request for the same session, without explicit save/restore calls.
+#
+
+
+def test_session_autosave_restore():
+    global server
+    server.server_slots = True
+    server.start()
+
+    prompt_a = "What is the capital of France?"
+
+    # session a, fresh slot
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["session_id"] == "a"
+    prompt_n_a = res.body["timings"]["prompt_n"]
+    assert prompt_n_a > 0
+    slot_id_a = res.body["id_slot"]
+
+    # session c pinned to the same slot evicts session a to disk
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Germany?",
+        "session_id": "c",
+        "id_slot": slot_id_a,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # session a again: its state must be restored from disk, full reuse
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["session_id"] == "a"
+    assert res.body["timings"]["prompt_n"] == 1
+    assert res.body["timings"]["cache_n"] == prompt_n_a - 1
+
+    # the evicted session file is on disk, named from the session id (model-tagged)
+    assert [session_dump_sid(f) for f in session_dumps(server)] == ["a"]
+
+    # the sessions are visible per slot
+    res = server.make_request("GET", "/slots")
+    assert res.status_code == 200
+    sessions = {s["session_id"] for s in res.body}
+    assert "a" in sessions and "c" in sessions
+
+
+def test_session_autosave_restore_headers():
+    global server
+    server.start()
+
+    prompt_a = "What is the capital of France?"
+
+    # session id delivered via the affinity headers instead of the body
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "cache_prompt": True,
+    }, headers={"x-session-id": "a"})
+    assert res.status_code == 200
+    assert res.body["session_id"] == "a"
+    prompt_n_a = res.body["timings"]["prompt_n"]
+    slot_id_a = res.body["id_slot"]
+
+    # another session evicts it to disk
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Germany?",
+        "id_slot": slot_id_a,
+        "cache_prompt": True,
+    }, headers={"x-session-id": "c"})
+    assert res.status_code == 200
+
+    # the session is restored from disk on the next request
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "cache_prompt": True,
+    }, headers={"session_id": "a"})
+    assert res.status_code == 200
+    assert res.body["session_id"] == "a"
+    assert res.body["timings"]["prompt_n"] == 1
+    assert res.body["timings"]["cache_n"] == prompt_n_a - 1
+
+
+def test_session_id_conflict():
+    global server
+    server.start()
+
+    # body and header disagree: the request must be rejected
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "session_id": "a",
+    }, headers={"x-session-id": "b"})
+    assert res.status_code == 400
+    assert "do not match" in res.body["error"]["message"]
+
+
+def test_session_id_invalid_chars():
+    global server
+    server.start()
+
+    # a session id that is invalid as a file name must be rejected
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "session_id": "a/b",
+    })
+    assert res.status_code == 400
+    assert "session_id" in res.body["error"]["message"]
+
+
+def test_session_autosave_across_restart():
+    global server
+    server.start()
+
+    prompt_a = "What is the capital of France?"
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    prompt_n_a = res.body["timings"]["prompt_n"]
+    slot_id_a = res.body["id_slot"]
+
+    # evict session a to disk
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Germany?",
+        "session_id": "c",
+        "id_slot": slot_id_a,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # the file must survive the restart and restore in the new process
+    server.stop()
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 1
+    assert res.body["timings"]["cache_n"] == prompt_n_a - 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="TerminateProcess does not run the shutdown path on Windows")
+def test_session_autosave_on_shutdown():
+    global server
+    server.start()
+
+    prompt_a = "What is the capital of France?"
+
+    # session a is never evicted, so it has no file on disk yet
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    prompt_n_a = res.body["timings"]["prompt_n"]
+    assert not any(f.endswith(".bin") for f in os.listdir(server.slot_save_path))
+
+    # on shutdown the in-memory session state must be flushed to disk
+    server.stop()
+    assert [session_dump_sid(f) for f in session_dumps(server)] == ["a"]
+
+    # in the new process the session must restore from that file
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 1
+    assert res.body["timings"]["cache_n"] == prompt_n_a - 1
+
+
+def test_session_autosave_on_sleep():
+    global server
+    server.sleep_idle_seconds = 1
+    server.start()
+
+    prompt_a = "What is the capital of France?"
+
+    # session a is never evicted, so it has no file on disk yet
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    prompt_n_a = res.body["timings"]["prompt_n"]
+    assert not any(f.endswith(".bin") for f in os.listdir(server.slot_save_path))
+
+    # after the idle timeout the server sleeps, which must flush the session to disk
+    # do not send requests while waiting, they reset the idle timer
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        time.sleep(2.0)
+        res = server.make_request("GET", "/props")
+        if res.body.get("is_sleeping"):
+            break
+    else:
+        pytest.fail("server did not go to sleep")
+
+    assert [session_dump_sid(f) for f in session_dumps(server)] == ["a"]
+
+    # in the new process the session must restore from that file
+    server.stop()
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 1
+    assert res.body["timings"]["cache_n"] == prompt_n_a - 1
+
+
+def test_session_without_save_path():
+    global server
+
+    # a server with sessions enabled but no slot_save_path: session ids still
+    # pin slots in memory, but evicted sessions cannot be restored
+    srv = ServerPreset.tinyllama2()
+    srv.temperature = 0.0
+    srv.session_id_headers = "x-session-id,session_id"
+    srv.start()
+    server = srv
+
+    prompt_a = "What is the capital of France?"
+
+    res = srv.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    prompt_n_a = res.body["timings"]["prompt_n"]
+    slot_id_a = res.body["id_slot"]
+
+    res = srv.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Germany?",
+        "session_id": "c",
+        "id_slot": slot_id_a,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # no save path means no restore: full re-prefill
+    res = srv.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == 0
+    assert res.body["timings"]["prompt_n"] == prompt_n_a
+
+
+def test_session_id_ignored_without_flag():
+    global server_noflag
+    server_noflag.start()
+
+    prompt_a = "What is the capital of France?"
+
+    # without --slot-save-sessions the session id is ignored, in the body and in the headers
+    res = server_noflag.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    }, headers={"x-session-id": "a"})
+    assert res.status_code == 200
+    assert res.body["session_id"] == ""
+    prompt_n_a = res.body["timings"]["prompt_n"]
+    slot_id_a = res.body["id_slot"]
+
+    # force the slot to be taken by another session
+    res = server_noflag.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Germany?",
+        "id_slot": slot_id_a,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # no file was written
+    server_noflag.stop()
+    files = [f for f in os.listdir(server_noflag.slot_save_path) if f.endswith(".bin")]
+    assert files == []
+
+MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
+
+
+def test_session_max_sessions():
+    global server
+    server.n_slots = 1
+    server.session_max_sessions = 2
+    server.start()
+
+    prompts = [
+        "What is the capital of France?",
+        "What is the capital of Germany?",
+        "What is the capital of Italy?",
+    ]
+    for sid, prompt in zip(["a", "b", "c"], prompts):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "session_id": sid,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+
+    # c holds the slot, b is on disk, the oldest (a) was pruned by the cap
+    assert {session_dump_sid(f) for f in session_dumps(server)} == {"b"}
+
+    # request a new session: c is evicted to disk, b is pruned
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Spain?",
+        "session_id": "d",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert {session_dump_sid(f) for f in session_dumps(server)} == {"c"}
+
+
+def test_session_sweep_counts_disk_files():
+    global server
+
+    # previous run (default cap): evict a session so its dump is left on disk
+    # (a plain stop does not flush, so the dump is created by eviction)
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "session_id": "z",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    slot_id_z = res.body["id_slot"]
+    # pin another session to the same slot to evict z to disk
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Germany?",
+        "session_id": "w",
+        "id_slot": slot_id_z,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    zdump = session_dump(server, "z")
+    assert zdump is not None
+    server.stop()
+
+    # age the leftover dump so it is older than anything created on the next run
+    past = time.time() - 86400
+    os.utime(zdump, (past, past))
+
+    # this run (cap of 1): the leftover must be registered at startup and count
+    # against the cap, so it is pruned when the new session arrives
+    server.session_max_sessions = 1
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Italy?",
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # the pre-existing file was the oldest, so it was pruned
+    assert not os.path.exists(zdump)
+
+
+def test_session_eviction_orders_stale_disk_sessions():
+    global server
+    server.n_slots = 1
+    server.start()
+
+    # previous run: two sessions, the first evicted to disk by the second
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Germany?",
+        "session_id": "w",
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    server.stop()
+
+    # age the leftover dumps, with distinct mtimes, so they all predate this run
+    past = time.time() - 86400
+    for i, name in enumerate(sorted(session_dumps(server))):
+        t = past - i * 60
+        os.utime(os.path.join(server.slot_save_path, name), (t, t))
+
+    # this run: one slot, cap of 2. the stale dumps are registered at startup, so
+    # with two in-memory sessions the cap is full and the new session must evict
+    # the oldest entry, which is a stale disk session, not an in-memory one
+    server.session_max_sessions = 2
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Italy?",
+        "session_id": "b",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    prompt_n_b = res.body["timings"]["prompt_n"]
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Spain?",
+        "session_id": "c",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # the stale dump(s) were pruned before b, whose dump survived
+    assert {session_dump_sid(f) for f in session_dumps(server)} == {"b"}
+
+    # b restores from its dump
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Italy?",
+        "session_id": "b",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 1
+    assert res.body["timings"]["cache_n"] == prompt_n_b - 1
+
+
+def test_session_sweep_gated_by_flag():
+    global server_noflag
+
+    # without the flag, leftover session files are not indexed or pruned
+    fake = os.path.join(server_noflag.slot_save_path, "llama-session-z.bin")
+    with open(fake, "wb") as f:
+        f.write(b"")
+
+    server_noflag.start()
+    assert os.path.exists(fake)
+    server_noflag.stop()
+    assert os.path.exists(fake)
+
+
+def test_session_autosave_draft_state(tmp_path):
+    # speculative server: the draft context state is saved and restored alongside the main one
+    server = ServerPreset.stories15m_moe()
+    server.slot_save_path = str(tmp_path)
+    server.temperature = 0.0
+    server.session_id_headers = "x-session-id,session_id"
+    server.model_draft = download_file(MODEL_DRAFT_FILE_URL)
+    server.spec_type = "draft-simple"
+    server.spec_draft_n_min = 1
+    server.spec_draft_n_max = 2
+    server.start()
+
+    prompt_a = "What is the capital of France?"
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    prompt_n_a = res.body["timings"]["prompt_n"]
+    slot_id_a = res.body["id_slot"]
+
+    # evict session a to disk
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Germany?",
+        "session_id": "c",
+        "id_slot": slot_id_a,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # the target and draft state are written to the same file
+    assert {session_dump_sid(f) for f in session_dumps(server)} == {"a"}
+
+    # restart: the session restores with the draft state included
+    server.stop()
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_a,
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["session_id"] == "a"
+    assert res.body["timings"]["prompt_n"] == 1
+    assert res.body["timings"]["cache_n"] == prompt_n_a - 1
+
+    # with a cap of one session, exactly one file survives the startup sweep
+    server.session_max_sessions = 1
+    server.stop()
+    server.start()
+    files = session_dumps(server)
+    assert len(files) == 1
+    sid = session_dump_sid(next(iter(files)))
+
+    # the surviving session restores from its file
+    prompt_map = {"a": prompt_a, "c": "What is the capital of Germany?"}
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt_map[sid],
+        "session_id": sid,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 1
+
+    # a new session evicts the survivor and prunes its file
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of Spain?",
+        "session_id": "d",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert session_dumps(server) == []
+
+
+# a session dump reuses the shared slot save/restore file format, so it carries the context checkpoints
+def test_session_autosave_carries_context_checkpoints(tmp_path):
+    server = ServerPreset.tinygemma3()
+    server.slot_save_path = str(tmp_path)
+    server.temperature = 0.0
+    server.cache_ram = 0
+    # Keep the first prompt checkpoint before the divergence point.
+    server.n_ubatch = 32
+    server.session_id_headers = "x-session-id,session_id"
+    server.start()
+
+    base = "The quick brown fox jumps over the lazy dog. " * 20
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": base + "The first ending of this story is a happy one.",
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    n_full = res.body["timings"]["prompt_n"]
+    slot_id_a = res.body["id_slot"]
+
+    # a divergent prompt leaves a checkpoint before the divergence point
+    res = server.make_request("POST", "/completion", data={
+        "prompt": base + "But the second ending was different and sad.",
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    n_live = res.body["timings"]["prompt_n"]
+    assert n_live < n_full
+
+    # make the live state the first ending again, so it is what gets evicted
+    res = server.make_request("POST", "/completion", data={
+        "prompt": base + "The first ending of this story is a happy one.",
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # evict session a to disk by pinning another session to its slot
+    res = server.make_request("POST", "/completion", data={
+        "prompt": base + "The third ending never happened at all.",
+        "session_id": "b",
+        "id_slot": slot_id_a,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # the dump holds the checkpoint appendix, like a manual slot save
+    a_dump = session_dump(server, "a")
+    assert a_dump is not None
+    with open(a_dump, "rb") as f:
+        off, ckpts = parse_ckpt_appendix(f.read())
+    assert len(ckpts) > 0
+
+    # the restored session resumes the divergent prompt from the saved checkpoint
+    res = server.make_request("POST", "/completion", data={
+        "prompt": base + "But the second ending was different and sad.",
+        "session_id": "a",
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["session_id"] == "a"
+    assert res.body["timings"]["prompt_n"] == n_live

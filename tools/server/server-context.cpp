@@ -25,6 +25,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -43,6 +44,8 @@
 #endif
 #include <windows.h>
 #endif
+
+namespace fs = std::filesystem;
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
@@ -91,6 +94,35 @@ static std::vector<llama_token> server_accept_replay(
     result.push_back(id);
 
     return result;
+}
+
+// case-insensitive scan of the headers named by --slot-save-sessions, in the given priority order
+static std::string session_id_from_headers(const std::map<std::string, std::string> & headers, const std::vector<std::string> & names) {
+    for (const auto & target : names) {
+        for (const auto & [hk, hv] : headers) {
+            if (hk.size() != target.size()) {
+                continue;
+            }
+
+            bool match = true;
+            for (size_t i = 0; i < target.size(); i++) {
+                char c = hk[i];
+                if (c >= 'A' && c <= 'Z') {
+                    c = char(c + 32);
+                }
+                if (c != target[i]) {
+                    match = false;
+                    break;
+                }
+            }
+
+            if (match) {
+                return hv;
+            }
+        }
+    }
+
+    return "";
 }
 
 // synthetic draft verification for benchmarking - accept draft tokens at random instead of by match with the target
@@ -348,6 +380,9 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // session held by this slot's KV state, empty if none
+    std::string session_id;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -396,6 +431,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        session_id.clear();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -834,6 +870,8 @@ struct server_slot {
             {"is_processing", is_processing()},
         };
 
+        res["session_id"] = session_id;
+
         const auto & ptask = task ? task : task_prev;
 
         if (ptask) {
@@ -1145,6 +1183,14 @@ private:
 
     server_slot_sched slot_sched;
 
+    // sessions: session id -> where its KV state lives
+    // accessed only on the task-queue thread, same as the slots
+    struct session_entry {
+        int slot = -1; // -1 if the state is only on disk
+        int64_t t_last = 0;
+    };
+    std::map<std::string, session_entry> sessions;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -1154,6 +1200,8 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        flush_sessions_to_disk();
+
         spec.reset();
         spec_init.reset();
 
@@ -1232,6 +1280,9 @@ private:
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
+
+        // persist the sessions held in RAM before the old context is replaced below
+        flush_sessions_to_disk();
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -1494,6 +1545,63 @@ private:
         }
 
         slots.clear();
+        sessions.clear();
+
+        // index the session files saved by previous runs so they can be restored,
+        // dropping the oldest ones beyond the cap and registering the survivors
+        if (params_base.session_id_enabled && !params_base.slot_save_path.empty()) {
+            const std::string prefix = "llama-session-" + session_model_tag() + "-";
+            const std::string suffix = ".bin";
+            std::map<std::string, int64_t> ondisk; // session id -> last modification time
+
+            // the registry compares t_last against ggml_time_us() (monotonic) values,
+            // so map each file's mtime onto the same axis: the current time at this
+            // instant minus how long ago the file was last written
+            const int64_t t0 = ggml_time_us();
+            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+
+            std::error_code ec_scan;
+            for (const auto & entry : fs::directory_iterator(params_base.slot_save_path, ec_scan)) {
+                if (!entry.is_regular_file()) {
+                    continue;
+                }
+                const std::string name = entry.path().filename().u8string();
+                if (name.size() <= prefix.size() + suffix.size() ||
+                    name.substr(0, prefix.size()) != prefix ||
+                    name.substr(name.size() - suffix.size()) != suffix) {
+                    continue;
+                }
+                const std::string sid = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+                std::error_code ec_mtime;
+                const auto mtime = fs::last_write_time(entry.path(), ec_mtime);
+                const int64_t mtime_ns = ec_mtime ? int64_t(0) : std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    mtime.time_since_epoch()).count();
+                const int64_t t = ec_mtime ? int64_t(0) : t0 - (now_ns - mtime_ns);
+                ondisk[sid] = std::max(ondisk[sid], t);
+            }
+
+            std::vector<std::string> order;
+            order.reserve(ondisk.size());
+            for (const auto & kv : ondisk) {
+                order.push_back(kv.first);
+            }
+            std::sort(order.begin(), order.end(), [&](const std::string & a, const std::string & b) {
+                return ondisk[a] > ondisk[b]; // newest first
+            });
+
+            const size_t n_keep = std::min<size_t>(order.size(), (size_t) params_base.session_max_sessions);
+            for (size_t i = n_keep; i < order.size(); ++i) {
+                std::error_code ec;
+                fs::remove(session_filepath(order[i]), ec);
+                ondisk.erase(order[i]);
+            }
+
+            // register the surviving sessions so they count against the cap
+            for (const auto & kv : ondisk) {
+                sessions[kv.first].t_last = kv.second;
+            }
+        }
 
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
@@ -1824,6 +1932,290 @@ private:
         return res;
     }
 
+    // file name of the session save file inside slot_save_path
+    // the client-supplied id must pass fs_validate_filename, checked when the request is parsed
+    // a short deterministic tag derived from the model path, so that in router mode
+    // each model writing to a shared --slot-save-path keeps its own per-session dumps
+    // (llama-session-<tag>-<id>.bin) instead of clobbering another model's files
+    std::string session_model_tag() const {
+        const std::string & src = params_base.model.path.empty() ? model_name : params_base.model.path;
+        uint64_t h = 14695981039346656037ULL; // FNV-1a 64-bit offset basis
+        for (const unsigned char c : src) {
+            h = (h ^ c) * 1099511628211ULL;   // FNV-1a 64-bit prime
+        }
+        static const char * hex = "0123456789abcdef";
+        char buf[9];
+        uint32_t v = (uint32_t)(h & 0xffffffffu);
+        for (int i = 7; i >= 0; --i) {
+            buf[i] = hex[v & 0xf];
+            v >>= 4;
+        }
+        buf[8] = '\0';
+        return std::string(buf);
+    }
+
+    std::string session_filepath(const std::string & session_id) const {
+        return params_base.slot_save_path + "llama-session-" + session_model_tag() + "-" + session_id + ".bin";
+    }
+
+    size_t slot_save_to_file(server_slot & slot, const std::string & filepath, double & t_ms, std::string * err_msg) {
+        const int64_t t_start = ggml_time_us();
+
+        std::vector<char> packed;
+        try {
+            packed = slot.prompt.tokens.serialize();
+        } catch (const std::exception & err) {
+            if (err_msg) {
+                *err_msg = err.what();
+            }
+            SLT_ERR(slot, "failed to serialize prompt: %s\n", err.what());
+            t_ms = 0.0;
+            return 0;
+        }
+
+        GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+        const size_t nwrite = llama_state_seq_save_file(
+            ctx_tgt, filepath.c_str(), slot.id,
+            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+
+        size_t n_total = nwrite;
+        bool ok = nwrite != 0;
+        if (ok) {
+            size_t n_ckpt = 0;
+            if (!save_slot_checkpoints(filepath, slot, n_ckpt)) {
+                ok = false;
+                if (err_msg) {
+                    *err_msg = "failed to append context checkpoints";
+                }
+            } else {
+                n_total += n_ckpt;
+            }
+        }
+        if (ok) {
+            size_t n_dft = 0;
+            if (!save_slot_draft(filepath, slot, n_dft)) {
+                ok = false;
+                if (err_msg) {
+                    *err_msg = "failed to append draft state";
+                }
+            } else {
+                n_total += n_dft;
+            }
+        }
+
+        if (!ok) {
+            std::error_code ec;
+            fs::remove(filepath, ec);
+            t_ms = 0.0;
+            return 0;
+        }
+
+        t_ms = (ggml_time_us() - t_start) / 1000.0;
+
+        return n_total;
+    }
+
+    size_t slot_restore_from_file(server_slot & slot, const std::string & filepath, double & t_ms, std::string * err_msg) {
+        const int64_t t_start = ggml_time_us();
+
+        size_t nread = 0;
+        try {
+            size_t n_packed = 0;
+            llama_tokens packed;
+            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
+            if (nread != 0) {
+                packed.resize(std::max<size_t>(1, n_packed));
+                nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
+            }
+            if (nread == 0) {
+                throw std::runtime_error("No available space in KV cache or invalid slot save file");
+            }
+            packed.resize(n_packed);
+
+            server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+
+            if (restored.size() > (size_t) slot.n_ctx) {
+                throw std::runtime_error("Restored prompt does not fit in the slot context");
+            }
+
+            if (!restored.validate(ctx_tgt)) {
+                throw std::runtime_error("Invalid tokens in slot save file");
+            }
+
+            slot.prompt.clear();
+            slot.prompt.tokens = std::move(restored);
+        } catch (const std::exception & err) {
+            slot.prompt_clear();
+            if (err_msg) {
+                *err_msg = err.what();
+            }
+            SLT_ERR(slot, "failed to restore from %s: %s\n", filepath.c_str(), err.what());
+            nread = 0;
+        }
+
+        size_t n_total = nread;
+        if (nread > 0) {
+            // nread is the end offset of the llama state payload within the file
+            const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
+            const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, slot);
+            n_total = nread + nread_ckpt + nread_dft;
+        }
+
+        t_ms = (ggml_time_us() - t_start) / 1000.0;
+
+        return n_total;
+    }
+
+    // persist the session held by the slot to disk and clear the stamp
+    // called before the slot's KV state is replaced or cleared
+    void evict_slot_session(server_slot & slot) {
+        if (slot.session_id.empty()) {
+            return;
+        }
+
+        const std::string sid = slot.session_id;
+
+        if (!params_base.slot_save_path.empty()) {
+            const std::string filepath = session_filepath(sid);
+
+            double t_ms = 0.0;
+            std::string err_msg;
+            const size_t n_bytes = slot_save_to_file(slot, filepath, t_ms, &err_msg);
+            if (n_bytes == 0) {
+                SLT_WRN(slot, "failed to save session %s to %s, continuing without persistence\n", sid.c_str(), filepath.c_str());
+            } else {
+                SLT_DBG(slot, "saved session %s to %s (%.2f ms, %zu bytes)\n", sid.c_str(), filepath.c_str(), t_ms, n_bytes);
+            }
+        }
+
+        auto it = sessions.find(sid);
+        if (it != sessions.end() && it->second.slot == slot.id) {
+            it->second.slot = -1;
+        }
+
+        slot.session_id.clear();
+    }
+
+    // mark the slot as holding the session and track it in the registry
+    // when the registry is full, the oldest entry that is not in a busy slot is dropped
+    // (its idle slot is cleared, its save file is removed)
+    void stamp_slot_session(server_slot & slot, const std::string & sid) {
+        slot.session_id = sid;
+
+        if (sessions.find(sid) == sessions.end() && sessions.size() >= (size_t) params_base.session_max_sessions) {
+            auto victim = sessions.end();
+            for (auto it = sessions.begin(); it != sessions.end(); ++it) {
+                if (it->second.slot >= 0) {
+                    server_slot * s = get_slot_by_id(it->second.slot);
+                    if (s && s->is_processing()) {
+                        continue; // cannot drop a session in a busy slot
+                    }
+                }
+                if (victim == sessions.end() || it->second.t_last < victim->second.t_last) {
+                    victim = it;
+                }
+            }
+
+            if (victim != sessions.end()) {
+                if (victim->second.slot >= 0) {
+                    server_slot * s = get_slot_by_id(victim->second.slot);
+                    if (s) {
+                        s->prompt_clear();
+                    }
+                }
+                if (!params_base.slot_save_path.empty()) {
+                    std::error_code ec;
+                    fs::remove(session_filepath(victim->first), ec);
+                }
+                sessions.erase(victim);
+            }
+        }
+
+        auto & entry = sessions[sid];
+        entry.slot = slot.id;
+        entry.t_last = ggml_time_us();
+    }
+
+    // persist all sessions held in RAM before the context is destroyed or replaced
+    // a session that was never evicted has no file yet, it would be lost otherwise
+    void flush_sessions_to_disk() {
+        if (ctx_tgt == nullptr) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            evict_slot_session(slot);
+        }
+    }
+
+    // load the session dump of sid into the slot if it exists on disk
+    void restore_session(server_slot & slot, const std::string & sid) {
+        if (params_base.slot_save_path.empty()) {
+            return;
+        }
+
+        const std::string filepath = session_filepath(sid);
+        if (!fs::exists(filepath)) {
+            return;
+        }
+
+        double t_ms = 0.0;
+        std::string err_msg;
+        if (slot_restore_from_file(slot, filepath, t_ms, &err_msg) > 0) {
+            SLT_INF(slot, "restored session %s from %s (%.2f ms)\n", sid.c_str(), filepath.c_str(), t_ms);
+        } else {
+            SLT_WRN(slot, "failed to restore session %s from %s, starting fresh\n", sid.c_str(), filepath.c_str(), t_ms);
+        }
+    }
+
+    // session-tagged requests: the slot is chosen by session identity, not by prompt state
+    // the caller applies the plan: evict the slot's held session, restore, then stamp
+    server_slot_plan select_session_slot(const server_task & task) {
+        if (task.session_id.empty() ||
+                (task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL)) {
+            return {};
+        }
+
+        const std::string & session_id = task.session_id;
+
+        // reuse the slot already holding this session
+        for (auto & slot : slots) {
+            if (slot.is_processing()) {
+                continue;
+            }
+            if (slot.session_id != session_id) {
+                continue;
+            }
+            if (task.id_slot != -1 && slot.id != task.id_slot) {
+                continue; // explicit pin takes priority
+            }
+
+            SLT_INF(slot, "selected slot by session id (%s)\n", session_id.c_str());
+            return { slot.id, false, true, false };
+        }
+
+        // no in-memory match: the victim is the pinned slot if it is idle, else the idle slot that loses the least
+        server_slot * victim = nullptr;
+        if (task.id_slot != -1) {
+            victim = get_slot_by_id(task.id_slot);
+            if (victim != nullptr && victim->is_processing()) {
+                victim = nullptr;
+            }
+        } else {
+            const auto free_slots = slot_sched.get_free_slots(get_slot_infos(), 1, -1);
+            if (!free_slots.empty()) {
+                victim = get_slot_by_id(free_slots[0]);
+            }
+        }
+
+        if (victim == nullptr) {
+            return {}; // no idle slot, the task will be deferred
+        }
+
+        SLT_INF(*victim, "selected slot for session (%s)\n", session_id.c_str());
+        return { victim->id, false, true, true };
+    }
+
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
     void cache_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.cache_idle_slots) {
@@ -1841,6 +2233,7 @@ private:
 
                 if (params_base.kv_unified) {
                     // [TAG_IDLE_SLOT_CLEAR]
+                    evict_slot_session(slot);
                     slot.prompt_clear();
                 }
             }
@@ -1898,6 +2291,7 @@ private:
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
+                evict_slot_session(slot);
                 slot.prompt_clear();
 
                 res = true;
@@ -2389,6 +2783,7 @@ private:
 
         res->id      = slot.task->id;
         res->id_slot = slot.id;
+        res->session_id = slot.session_id;
 
         res->index = slot.task->index;
 
@@ -3010,7 +3405,11 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    // session-tagged requests are slotted by session identity, the rest by prompt state
+                    server_slot_plan plan = select_session_slot(task);
+                    if (!plan.session) {
+                        plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    }
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3045,6 +3444,18 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    if (slot->session_id != task.session_id) {
+                        // the incoming task takes over the slot, persist the session it holds first
+                        evict_slot_session(*slot);
+                    }
+
+                    if (plan.session) {
+                        if (plan.restore_session) {
+                            restore_session(*slot, task.session_id);
+                        }
+                        stamp_slot_session(*slot, task.session_id);
+                    }
+
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
@@ -3201,42 +3612,16 @@ private:
                         break;
                     }
 
-                    const int64_t t_start = ggml_time_us();
-
                     std::string filename = task.slot_action.filename;
-                    std::string filepath = task.slot_action.filepath;
+                    const std::string & filepath = task.slot_action.filepath;
 
-                    std::vector<char> packed;
-                    try {
-                        packed = slot->prompt.tokens.serialize();
-                    } catch (const std::exception & err) {
-                        send_error(task, err.what(), ERROR_TYPE_NOT_SUPPORTED);
-                        break;
-                    }
-
-                    GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
-                    const size_t nwrite = llama_state_seq_save_file(
-                        ctx_tgt, filepath.c_str(), slot->id,
-                        reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+                    double t_save_ms = 0.0;
+                    std::string err_msg;
+                    const size_t nwrite = slot_save_to_file(*slot, filepath, t_save_ms, &err_msg);
                     if (nwrite == 0) {
-                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
+                        send_error(task, err_msg.empty() ? "Unable to save slot" : err_msg, ERROR_TYPE_SERVER);
                         break;
                     }
-
-                    size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
-                        send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    size_t nwrite_dft = 0;
-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
-                        send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    const int64_t t_end = ggml_time_us();
-                    const double t_save_ms = (t_end - t_start) / 1000.0;
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
@@ -3244,7 +3629,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = nwrite;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3263,49 +3648,16 @@ private:
                         break;
                     }
 
-                    const int64_t t_start = ggml_time_us();
-
                     std::string filename = task.slot_action.filename;
-                    std::string filepath = task.slot_action.filepath;
+                    const std::string & filepath = task.slot_action.filepath;
 
-                    size_t nread = 0;
-                    try {
-                        size_t n_packed = 0;
-                        llama_tokens packed;
-                        nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-                        if (nread != 0) {
-                            packed.resize(std::max<size_t>(1, n_packed));
-                            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
-                        }
-                        if (nread == 0) {
-                            throw std::runtime_error("No available space in KV cache or invalid slot save file");
-                        }
-                        packed.resize(n_packed);
-
-                        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
-
-                        if (restored.size() > (size_t) slot->n_ctx) {
-                            throw std::runtime_error("Restored prompt does not fit in the slot context");
-                        }
-
-                        if (!restored.validate(ctx_tgt)) {
-                            throw std::runtime_error("Invalid tokens in slot save file");
-                        }
-
-                        slot->prompt.clear();
-                        slot->prompt.tokens = std::move(restored);
-                    } catch (const std::exception & err) {
-                        slot->prompt_clear();
-                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                    double t_restore_ms = 0.0;
+                    std::string err_msg;
+                    const size_t nread = slot_restore_from_file(*slot, filepath, t_restore_ms, &err_msg);
+                    if (nread == 0) {
+                        send_error(task, std::string("Unable to restore slot: ") + err_msg, ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-
-                    // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
-
-                    const int64_t t_end = ggml_time_us();
-                    const double t_restore_ms = (t_end - t_start) / 1000.0;
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
@@ -3313,7 +3665,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = nread;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -5355,6 +5707,22 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
+
+            // session id: body field and/or the headers named by --slot-save-sessions, they must agree if both are present
+            // without the flag the session id is not read at all
+            if (params.session_id_enabled) {
+                std::string session_id = json_value(data, "session_id", std::string());
+                const std::string session_header = session_id_from_headers(req.headers, params.session_id_headers);
+                if (!session_header.empty() && !session_id.empty() && session_id != session_header) {
+                    throw std::runtime_error("session_id in the request body and in the headers do not match");
+                }
+                task.session_id = session_id.empty() ? session_header : session_id;
+
+                // the id becomes part of the save file name, it must be a valid filename
+                if (!task.session_id.empty() && !fs_validate_filename("llama-session-" + task.session_id + ".bin")) {
+                    throw std::runtime_error("session_id contains characters invalid in the save file name");
+                }
+            }
 
             // OAI-compat
             task.params.res_type          = res_type;
